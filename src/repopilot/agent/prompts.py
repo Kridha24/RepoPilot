@@ -77,7 +77,11 @@ def build_understand_messages(issue_title: str, issue_body: str) -> list[ChatMes
     ]
 
 
-def _format_code_context(file_contents: dict[str, str], *, max_chars_per_file: int = 4000) -> str:
+def _format_code_context(
+    file_contents: dict[str, str],
+    *,
+    max_chars_per_file: int = 16_000,
+) -> str:
     blocks: list[str] = []
     for file_path, numbered_text in file_contents.items():
         blocks.append(

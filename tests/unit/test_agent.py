@@ -91,6 +91,29 @@ def _patch_json() -> str:
     )
 
 
+def _two_stage_passing_sandbox() -> FakeSandboxRunner:
+    return FakeSandboxRunner(
+        results=[
+            SandboxResult(
+                executed=True,
+                passed=False,
+                exit_code=1,
+                stdout="1 failed in 0.03s",
+                stderr="",
+                duration_ms=30.0,
+            ),
+            SandboxResult(
+                executed=True,
+                passed=True,
+                exit_code=0,
+                stdout="2 passed in 0.05s",
+                stderr="",
+                duration_ms=50.0,
+            ),
+        ]
+    )
+
+
 def test_agent_happy_path_logs_steps_citations_diff_and_sandbox_result(tmp_path: Path) -> None:
     repo_dir = tmp_path / "repo"
     _init_sample_repo(repo_dir)
@@ -105,7 +128,7 @@ def test_agent_happy_path_logs_steps_citations_diff_and_sandbox_result(tmp_path:
     )
     embedder = FakeEmbeddingProvider(dimension=32)
     store = InMemoryChunkStore()
-    sandbox = FakeSandboxRunner()
+    sandbox = _two_stage_passing_sandbox()
     streamed_steps: list[StepLog] = []
     settings = Settings(_env_file=None, embedding_provider="fake", embedding_dim=32)
 
@@ -133,6 +156,7 @@ def test_agent_happy_path_logs_steps_citations_diff_and_sandbox_result(tmp_path:
 
     step_names = [s["node_name"] for s in result.steps]
     assert step_names == [
+        "ingest",
         "understand_issue",
         "search",
         "read_file",
@@ -141,13 +165,35 @@ def test_agent_happy_path_logs_steps_citations_diff_and_sandbox_result(tmp_path:
         "run_tests",
         "review",
     ]
-    assert len(streamed_steps) == 7
+    assert len(streamed_steps) == 8
     assert result.total_prompt_tokens > 0
     assert result.total_duration_ms >= 0.0
 
     # Verify prompt injection boundaries in every LLM call
     for call in llm.calls:
         assert "<untrusted_issue>" in call[1].content
+
+    # Re-running the same repo + commit hits the chunk store cache (skips `ingest` step)
+    llm2 = FakeLLMProvider(
+        responses=[
+            json.dumps({"summary": "parse_port crashes", "search_queries": ["parse_port"]}),
+            _plan_json(),
+            _patch_json(),
+            json.dumps({"summary": "Looks good", "feedback": "All tests passed."}),
+        ]
+    )
+    result2 = run_agent_for_issue(
+        repo_url=str(repo_dir),
+        issue_url="https://github.com/acme/repo/issues/1",
+        issue_title="parse_port raises wrong error on empty string",
+        issue_body="",
+        store=store,
+        embedder=embedder,
+        llm=llm2,
+        sandbox=_two_stage_passing_sandbox(),
+        settings=settings,
+    )
+    assert [s["node_name"] for s in result2.steps][0] == "understand_issue"
 
 
 def test_agent_retries_and_caps_at_3_retries(tmp_path: Path) -> None:
@@ -199,7 +245,7 @@ def test_agent_retries_and_caps_at_3_retries(tmp_path: Path) -> None:
 
     assert result.status == "failed"
     assert result.retry_count == 3
-    assert len(sandbox.calls) == 4  # initial + 3 retries
+    assert len(sandbox.calls) == 8  # (Stage 1 baseline + Stage 2 patched) * 4 attempts
 
 
 def test_agent_stops_when_spend_limit_exceeded(tmp_path: Path) -> None:
@@ -280,3 +326,218 @@ def test_agent_does_not_retry_when_docker_unavailable(
     assert result.sandbox_executed is False
     assert result.retry_count == 0
     assert "Docker binary not found" in result.test_output
+
+
+def test_centered_excerpt_preserves_deep_lines_beyond_4000_chars(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "big_repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "dev@example.com"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Dev"],
+        cwd=repo_dir,
+        check=True,
+        capture_output=True,
+    )
+    padding_funcs = [f"def pad_{i}(x: int) -> int:\n    return x + {i}\n\n" for i in range(350)]
+    target_fn = (
+        "def deep_bug_handler(val: str) -> int:\n"
+        "    # line deep past 4000 chars\n"
+        "    return int(val)\n"
+    )
+    (repo_dir / "big_mod.py").write_text("".join(padding_funcs) + target_fn, encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+
+    llm = FakeLLMProvider(
+        responses=[
+            json.dumps({"summary": "deep bug", "search_queries": ["deep_bug_handler"]}),
+            json.dumps(
+                {
+                    "root_cause": "deep_bug_handler misses empty check",
+                    "citations": [
+                        {
+                            "file_path": "big_mod.py",
+                            "start_line": 1051,
+                            "end_line": 1053,
+                            "reason": "bug",
+                        }
+                    ],
+                    "plan": "Validate empty string",
+                }
+            ),
+            json.dumps(
+                {
+                    "edits": [
+                        {
+                            "file_path": "big_mod.py",
+                            "search": "    # line deep past 4000 chars\n    return int(val)",
+                            "replace": (
+                                "    if not val:\n"
+                                "        raise ValueError('empty')\n"
+                                "    return int(val)"
+                            ),
+                        }
+                    ],
+                    "test_files": [
+                        {
+                            "file_path": "tests/test_big.py",
+                            "content": (
+                                "import pytest\nfrom big_mod import deep_bug_handler\n\n"
+                                "def test_deep():\n"
+                                "    with pytest.raises(ValueError):\n"
+                                "        deep_bug_handler('')\n"
+                            ),
+                        }
+                    ],
+                    "test_paths": ["tests/test_big.py"],
+                }
+            ),
+            json.dumps({"summary": "ok", "feedback": "passed"}),
+        ]
+    )
+    settings = Settings(_env_file=None, embedding_provider="fake", embedding_dim=32)
+    result = run_agent_for_issue(
+        repo_url=str(repo_dir),
+        issue_url="https://github.com/acme/big/issues/5",
+        issue_title="deep_bug_handler crashes on empty input",
+        issue_body="deep_bug_handler fails when val is ''",
+        store=InMemoryChunkStore(),
+        embedder=FakeEmbeddingProvider(dimension=32),
+        llm=llm,
+        sandbox=_two_stage_passing_sandbox(),
+        settings=settings,
+    )
+    assert result.status == "succeeded"
+    # Verify deep_bug_handler was actually included in the plan prompt (call index 1)
+    assert "deep_bug_handler" in llm.calls[1][1].content
+    assert "omitted]" in llm.calls[1][1].content
+
+
+def test_ingestion_cost_counts_against_spend_limit(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "cost_repo"
+    _init_sample_repo(repo_dir)
+
+    class CostlyEmbedder(FakeEmbeddingProvider):
+        def embed_texts(self, texts: list[str]):
+            res = super().embed_texts(texts)
+            from repopilot.providers.base import EmbeddingResult
+
+            return EmbeddingResult(
+                vectors=res.vectors,
+                model="text-embedding-3-small",
+                usage=TokenUsage(prompt_tokens=100, cost_usd=0.25),
+            )
+
+    settings = Settings(
+        _env_file=None,
+        embedding_provider="fake",
+        embedding_dim=32,
+        max_run_cost_usd=0.10,
+    )
+    llm = FakeLLMProvider()
+    result = run_agent_for_issue(
+        repo_url=str(repo_dir),
+        issue_url="https://github.com/acme/repo/issues/6",
+        issue_title="parse_port bug",
+        issue_body="",
+        store=InMemoryChunkStore(),
+        embedder=CostlyEmbedder(dimension=32),
+        llm=llm,
+        sandbox=_two_stage_passing_sandbox(),
+        settings=settings,
+    )
+    assert result.budget_exceeded is True
+    assert result.status == "budget_exceeded"
+    assert result.total_cost_usd >= 0.25
+    assert len(llm.calls) == 0  # Stopped before making any LLM calls!
+
+
+def test_agent_rejects_false_positive_regression_test_passing_on_baseline(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "fp_repo"
+    _init_sample_repo(repo_dir)
+
+    llm = FakeLLMProvider(
+        responses=[
+            json.dumps({"summary": "bug", "search_queries": ["parse_port"]}),
+            _plan_json(),
+            _patch_json(),
+            json.dumps({"summary": "Rejected", "feedback": "Test did not fail on baseline"}),
+        ]
+    )
+    settings = Settings(_env_file=None, embedding_provider="fake", embedding_dim=32)
+    sandbox = FakeSandboxRunner(
+        results=[
+            SandboxResult(
+                executed=True,
+                passed=True,
+                exit_code=0,
+                stdout="1 passed",
+                stderr="",
+                duration_ms=10.0,
+            )
+        ]
+    )
+    result = run_agent_for_issue(
+        repo_url=str(repo_dir),
+        issue_url="https://github.com/acme/repo/issues/7",
+        issue_title="parse_port bug",
+        issue_body="",
+        store=InMemoryChunkStore(),
+        embedder=FakeEmbeddingProvider(dimension=32),
+        llm=llm,
+        sandbox=sandbox,
+        settings=settings,
+        max_retries=0,
+    )
+    assert result.status == "failed"
+    assert result.tests_passed is False
+    assert "False-positive verification rejected" in result.test_output
+    assert len(sandbox.calls) == 1  # Never ran Stage 2 after Stage 1 false positive
+
+
+def test_agent_rejects_baseline_syntax_error_exit_code_2(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "syntax_repo"
+    _init_sample_repo(repo_dir)
+
+    llm = FakeLLMProvider(
+        responses=[
+            json.dumps({"summary": "bug", "search_queries": ["parse_port"]}),
+            _plan_json(),
+            _patch_json(),
+            json.dumps({"summary": "Syntax error", "feedback": "Fix test syntax"}),
+        ]
+    )
+    settings = Settings(_env_file=None, embedding_provider="fake", embedding_dim=32)
+    sandbox = FakeSandboxRunner(
+        results=[
+            SandboxResult(
+                executed=True,
+                passed=False,
+                exit_code=2,
+                stdout="",
+                stderr="SyntaxError",
+                duration_ms=10.0,
+            )
+        ]
+    )
+    result = run_agent_for_issue(
+        repo_url=str(repo_dir),
+        issue_url="https://github.com/acme/repo/issues/8",
+        issue_title="parse_port bug",
+        issue_body="",
+        store=InMemoryChunkStore(),
+        embedder=FakeEmbeddingProvider(dimension=32),
+        llm=llm,
+        sandbox=sandbox,
+        settings=settings,
+        max_retries=0,
+    )
+    assert result.status == "failed"
+    assert result.tests_passed is False
+    assert "expected exit code 1, got 2" in result.test_output

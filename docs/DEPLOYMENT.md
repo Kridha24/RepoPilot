@@ -63,7 +63,7 @@ The sandbox image:
 - Enforces CPU (`--cpus=1.0`), memory (`--memory=512m`), PID (`--pids-limit=128`), and execution time caps
 - Receives only a filtered tar stream over `stdin` (no `.git`, no `.env`, no host mounts, no Docker socket)
 
-> **Sandbox Runtime Topology:** When running the API on a host or VM with Docker available, configure `DOCKER_HOST` to point the API worker at an isolated Docker daemon (or TLS-protected DinD sidecar) so test containers never share secrets, host directories, or the Docker socket.
+> **Sandbox Runtime Topology:** In `docker-compose.yml`, the `api` service talks to an isolated `sandbox-daemon` (`docker:27-dind`) over mutual TLS (`DOCKER_HOST=tcp://sandbox-daemon:2376`, `DOCKER_TLS_VERIFY=1`, `DOCKER_CERT_PATH=/certs/client`) so test containers never share host folders, secrets, or the host Docker socket, and no unauthenticated Docker daemon port is exposed.
 
 ---
 

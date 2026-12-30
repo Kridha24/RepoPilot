@@ -6,6 +6,11 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from repopilot.db.rag_store import (
+    RagCitationRecord,
+    RagConversationRecord,
+    RepositoryStatusRecord,
+)
 from repopilot.db.run_store import CitationRecord as CitationSchema
 from repopilot.db.run_store import RunDetailRecord as RunDetailResponse
 from repopilot.ingestion.git_client import GitError, parse_repo_url
@@ -120,15 +125,117 @@ class RepoExploreResponse(BaseModel):
     issues_error: str | None = None
 
 
+class IndexRepositoryRequest(BaseModel):
+    """Payload to enqueue full repository ingestion and AST/vector indexing."""
+
+    repo_url: str = Field(..., min_length=1)
+    commit_sha: str | None = Field(default=None)
+    force_reindex: bool = Field(default=False)
+
+    @field_validator("repo_url")
+    @classmethod
+    def _validate_repo_url(cls, value: str) -> str:
+        try:
+            parse_repo_url(value)
+        except GitError as exc:
+            raise ValueError(str(exc)) from exc
+        return value.strip()
+
+
+class IndexedSymbolSchema(BaseModel):
+    """AST symbol span inside an indexed file."""
+
+    symbol_name: str
+    symbol_type: str
+    start_line: int
+    end_line: int
+
+
+class IndexedFileSchema(BaseModel):
+    """Indexed repository file summary with stored AST symbols."""
+
+    file_path: str
+    chunk_count: int
+    total_tokens: int
+    symbols: list[IndexedSymbolSchema] = Field(default_factory=list)
+
+
+class RepositoryFilesResponse(BaseModel):
+    """Indexed file catalog for an indexed repository."""
+
+    repo_id: str
+    commit_sha: str
+    total_files: int
+    total_chunks: int
+    files: list[IndexedFileSchema] = Field(default_factory=list)
+
+
+class IndexedFileContentResponse(BaseModel):
+    """Reconstructed source code preview for an indexed repository file."""
+
+    repo_id: str
+    commit_sha: str
+    file_path: str
+    content: str
+    start_line: int
+    end_line: int
+    chunk_count: int
+
+
+class RepositoryChatRequest(BaseModel):
+    """Question-answering payload for an indexed repository."""
+
+    question: str = Field(..., min_length=1, max_length=2000)
+    conversation_id: str | None = Field(default=None)
+    commit_sha: str | None = Field(default=None)
+    mode: Literal["vector", "keyword", "hybrid"] = "hybrid"
+    use_rerank: bool = Field(default=False)
+    max_context_tokens: int | None = Field(default=None, ge=256, le=32_768)
+    language: Literal["auto", "en", "hinglish"] = "auto"
+
+
+class RepositoryChatResponse(BaseModel):
+    """Grounded RAG answer with validated citations and runtime metrics."""
+
+    conversation_id: str
+    repo_id: str
+    commit_sha: str
+    answer: str
+    insufficient_evidence: bool
+    language: Literal["en", "hinglish"]
+    citations: list[RagCitationRecord] = Field(default_factory=list)
+    rejected_citations_count: int = 0
+    retrieved_context_count: int = 0
+    metrics: dict[str, object] = Field(default_factory=dict)
+
+
+class DeleteRepositoryResponse(BaseModel):
+    """Confirmation payload after deleting an indexed repository."""
+
+    deleted: bool
+    repo_id: str
+
+
 __all__ = [
     "CitationSchema",
     "CreateRunRequest",
+    "DeleteRepositoryResponse",
     "ExploreRepoRequest",
     "HealthResponse",
+    "IndexRepositoryRequest",
+    "IndexedFileContentResponse",
+    "IndexedFileSchema",
+    "IndexedSymbolSchema",
     "ModuleSummarySchema",
     "OpenIssueSchema",
+    "RagCitationRecord",
+    "RagConversationRecord",
     "ReadinessResponse",
     "RepoExploreResponse",
+    "RepositoryChatRequest",
+    "RepositoryChatResponse",
+    "RepositoryFilesResponse",
+    "RepositoryStatusRecord",
     "RunCreatedResponse",
     "RunDetailResponse",
     "RunStatusLiteral",

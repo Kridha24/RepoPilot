@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import resource
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -20,7 +22,7 @@ from repopilot.evaluation.metrics import (
     reciprocal_rank,
     summarize_setup,
 )
-from repopilot.ingestion.git_client import parse_repo_url
+from repopilot.ingestion.git_client import GitRepoInfo
 from repopilot.ingestion.pipeline import ingest_repository
 from repopilot.providers.base import EmbeddingProvider, LLMProvider
 from repopilot.retrieval.service import RetrievalConfig, retrieve_for_query
@@ -41,10 +43,17 @@ class EvalReport:
     summaries: list[SetupEvalSummary]
     embedder_model: str
     llm_model: str | None
+    is_simulated: bool = True
+    indexing_time_seconds: float = 0.0
+    indexing_tokens: int = 0
+    chunks_created: int = 0
+    chunks_reused: int = 0
+    cache_hit_rate: float = 0.0
+    peak_memory_mb: float = 0.0
 
 
 def default_eval_setups(*, include_llm_rerank: bool = False) -> list[EvalSetup]:
-    """Return the default retrieval setups (>= 3) for Phase 3 comparison."""
+    """Return the default retrieval setups (>= 3) for evaluation comparison."""
     setups = [
         EvalSetup(
             name="keyword_only",
@@ -123,8 +132,13 @@ def _index_case_commit(
     embedder: EmbeddingProvider,
     repo_source: str,
     settings: Settings,
-) -> uuid.UUID:
-    repo_info = parse_repo_url(repo_source)
+) -> tuple[uuid.UUID, int, int, int]:
+    """Return `(indexed_commit_id, chunks_created, chunks_reused, embedding_tokens)`."""
+    repo_info = GitRepoInfo(
+        owner=case.repo_owner,
+        name=case.repo_name,
+        clone_url=case.repo_url,
+    )
     repo_id = store.get_or_create_repository(
         owner=repo_info.owner,
         name=repo_info.name,
@@ -136,7 +150,8 @@ def _index_case_commit(
         embedding_model=embedder.model_name,
     )
     if existing_id is not None:
-        return existing_id
+        existing_chunks = store.list_chunks(indexed_commit_id=existing_id)
+        return existing_id, 0, len(existing_chunks), 0
 
     ingest_res = ingest_repository(
         repo_source,
@@ -144,6 +159,7 @@ def _index_case_commit(
         embedder=embedder,
         commit_sha=case.base_commit_sha,
         settings=settings,
+        repo_identity=repo_info,
     )
     commit_id = ingest_res.indexed_commit_id or store.get_indexed_commit_id(
         repo_id=repo_id,
@@ -152,7 +168,19 @@ def _index_case_commit(
     )
     if commit_id is None:
         raise RuntimeError(f"Failed to index {case.case_id} @ {case.base_commit_sha}")
-    return commit_id
+    return (
+        commit_id,
+        ingest_res.chunks_created,
+        ingest_res.chunks_reused,
+        ingest_res.embedding_tokens,
+    )
+
+
+def _peak_rss_mb() -> float:
+    usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # macOS reports ru_maxrss in bytes; Linux reports KiB.
+    divisor = (1024 * 1024) if sys.platform == "darwin" else 1024
+    return round(usage / divisor, 2)
 
 
 def run_evaluation(
@@ -180,7 +208,12 @@ def run_evaluation(
 
     try:
         # 1. Index every case's pre-fix base commit once (cached by SHA + content_hash).
+        idx_started = time.perf_counter()
         commit_ids: dict[str, uuid.UUID] = {}
+        total_created = 0
+        total_reused = 0
+        total_idx_tokens = 0
+
         for case in cases:
             repo_key = (case.repo_owner, case.repo_name)
             if repo_sources and repo_key in repo_sources:
@@ -194,13 +227,21 @@ def run_evaluation(
                 )
                 source = str(mirror)
 
-            commit_ids[case.case_id] = _index_case_commit(
+            cid, created, reused, idx_tok = _index_case_commit(
                 case,
                 store=store,
                 embedder=embedder,
                 repo_source=source,
                 settings=cfg_settings,
             )
+            commit_ids[case.case_id] = cid
+            total_created += created
+            total_reused += reused
+            total_idx_tokens += idx_tok
+
+        indexing_seconds = time.perf_counter() - idx_started
+        total_chunks_seen = total_created + total_reused
+        cache_hit_rate = (total_reused / total_chunks_seen) if total_chunks_seen > 0 else 0.0
 
         # 2. Evaluate each setup using ONLY issue title + body (zero PR text).
         summaries: list[SetupEvalSummary] = []
@@ -232,10 +273,18 @@ def run_evaluation(
                 )
             summaries.append(summarize_setup(setup.name, case_results))
 
+        is_simulated = embedder.model_name.startswith("fake")
         return EvalReport(
             summaries=summaries,
             embedder_model=embedder.model_name,
             llm_model=llm.model_name if llm is not None else None,
+            is_simulated=is_simulated,
+            indexing_time_seconds=round(indexing_seconds, 2),
+            indexing_tokens=total_idx_tokens,
+            chunks_created=total_created,
+            chunks_reused=total_reused,
+            cache_hit_rate=round(cache_hit_rate, 4),
+            peak_memory_mb=_peak_rss_mb(),
         )
     finally:
         if tmp_cache is not None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -28,7 +29,7 @@ from repopilot.config import Settings, get_settings
 from repopilot.db.repository import ChunkStore
 from repopilot.ingestion.git_client import clone_and_checkout, parse_repo_url
 from repopilot.ingestion.pipeline import ingest_repository
-from repopilot.providers.base import EmbeddingProvider, LLMProvider
+from repopilot.providers.base import EmbeddingProvider, LLMProvider, TokenUsage
 from repopilot.retrieval.service import RetrievalConfig
 from repopilot.sandbox.docker_runner import SandboxRunner
 
@@ -127,6 +128,7 @@ def run_agent_for_issue(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     try:
+        tracker = RunTracker(max_cost_usd=cfg.max_run_cost_usd, on_step=on_step)
         resolved_sha = clone_and_checkout(repo_info, repo_dir, commit_sha=commit_sha)
         indexed_commit_id = store.get_indexed_commit_id(
             repo_id=repo_id,
@@ -134,29 +136,61 @@ def run_agent_for_issue(
             embedding_model=embedder.model_name,
         )
         if indexed_commit_id is None:
+            ingest_started = time.perf_counter()
             ingest_res = ingest_repository(
-                str(repo_dir),
+                repo_url,
                 store=store,
                 embedder=embedder,
                 commit_sha=resolved_sha,
                 settings=cfg,
+                repo_identity=repo_info,
+                local_repo_dir=repo_dir,
             )
-            # Re-check under the original repo_id (since local clone path may have owner="local")
-            local_info = parse_repo_url(str(repo_dir))
-            local_repo_id = store.get_or_create_repository(
-                owner=local_info.owner,
-                name=local_info.name,
-                url=local_info.clone_url,
+            tracker.record_step(
+                node_name="ingest",
+                duration_ms=(time.perf_counter() - ingest_started) * 1000.0,
+                model_name=embedder.model_name,
+                usage=TokenUsage(
+                    prompt_tokens=ingest_res.embedding_tokens,
+                    cost_usd=ingest_res.embedding_cost_usd,
+                ),
+                input_summary={"commit_sha": resolved_sha[:12]},
+                output_summary={
+                    "chunks_created": ingest_res.chunks_created,
+                    "chunks_reused": ingest_res.chunks_reused,
+                },
             )
             indexed_commit_id = ingest_res.indexed_commit_id or store.get_indexed_commit_id(
-                repo_id=local_repo_id,
+                repo_id=repo_id,
                 commit_sha=resolved_sha,
                 embedding_model=embedder.model_name,
             )
             if indexed_commit_id is None:
                 raise RuntimeError("Failed to index repository for agent execution.")
 
-        tracker = RunTracker(max_cost_usd=cfg.max_run_cost_usd, on_step=on_step)
+        if tracker.budget_exceeded:
+            return AgentRunResult(
+                status="budget_exceeded",
+                issue_url=issue_url,
+                commit_sha=resolved_sha,
+                candidate_files=[],
+                root_cause_explanation="",
+                citations=[],
+                proposed_diff="",
+                modified_files=[],
+                sandbox_executed=False,
+                tests_passed=False,
+                test_output="",
+                review_feedback="Run spend limit reached during repository ingestion.",
+                retry_count=0,
+                budget_exceeded=True,
+                total_prompt_tokens=tracker.total_prompt_tokens,
+                total_completion_tokens=tracker.total_completion_tokens,
+                total_cost_usd=tracker.total_cost_usd,
+                total_duration_ms=tracker.total_duration_ms,
+                steps=[s.to_dict() for s in tracker.steps],
+            )
+
         deps = AgentDependencies(
             llm=llm,
             embedder=embedder,

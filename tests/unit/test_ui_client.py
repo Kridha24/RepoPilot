@@ -94,3 +94,82 @@ def test_explore_client_and_readable_api_error() -> None:
 
     with pytest.raises(ApiClientError, match="HTTP 422: Expected issue URL"):
         submit_issue_run("http://localhost:8000", "https://github.com/acme/demo", client=client)
+
+
+def test_validate_issue_tab_input_catches_repo_urls_and_stale_404() -> None:
+    repo_msg = ui_app.validate_issue_tab_input("https://github.com/Kridha24/HomeMind-AI.git")
+    assert repo_msg is not None and "repository URL" in repo_msg
+    assert ui_app.validate_issue_tab_input("https://github.com/pallets/click/issues/3362") is None
+
+    def handler_404(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    client_404 = httpx.Client(transport=httpx.MockTransport(handler_404))
+    with pytest.raises(ApiClientError, match="Restart `repopilot-api`"):
+        explore_repository_api(
+            "http://localhost:8000",
+            "https://github.com/Kridha24/HomeMind-AI.git",
+            client=client_404,
+        )
+
+
+def test_ui_rag_client_helpers() -> None:
+    from repopilot.ui.client import (
+        chat_repository_api,
+        delete_repository_api,
+        get_repository_status_api,
+        index_repository_api,
+        list_repository_conversations_api,
+        list_repository_files_api,
+    )
+
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/repositories/index":
+            return httpx.Response(202, json={"repo_id": "repo-1", "status": "queued"})
+        if request.url.path == "/repositories/repo-1/status":
+            return httpx.Response(200, json={"repo_id": "repo-1", "status": "ready"})
+        if request.url.path == "/repositories/repo-1/files":
+            return httpx.Response(200, json={"repo_id": "repo-1", "files": []})
+        if request.url.path == "/repositories/repo-1/chat":
+            return httpx.Response(
+                200,
+                json={"conversation_id": "c1", "answer": "Auth uses X-API-Key", "citations": []},
+            )
+        if request.url.path == "/repositories/repo-1/conversations":
+            return httpx.Response(200, json=[{"conversation_id": "c1", "messages": []}])
+        if request.method == "DELETE" and request.url.path == "/repositories/repo-1":
+            return httpx.Response(200, json={"deleted": True, "repo_id": "repo-1"})
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    res_idx = index_repository_api("http://localhost:8000", "https://github.com/a/b", client=client)
+    assert res_idx["status"] == "queued"
+    assert (
+        get_repository_status_api("http://localhost:8000", "repo-1", client=client)["status"]
+        == "ready"
+    )
+    assert (
+        list_repository_files_api("http://localhost:8000", "repo-1", client=client)["repo_id"]
+        == "repo-1"
+    )
+    assert (
+        chat_repository_api("http://localhost:8000", "repo-1", "How?", client=client)[
+            "conversation_id"
+        ]
+        == "c1"
+    )
+    convs = list_repository_conversations_api("http://localhost:8000", "repo-1", client=client)
+    assert len(convs) == 1
+    deleted = delete_repository_api("http://localhost:8000", "repo-1", client=client)
+    assert deleted["deleted"] is True
+    assert calls == [
+        ("POST", "/repositories/index"),
+        ("GET", "/repositories/repo-1/status"),
+        ("GET", "/repositories/repo-1/files"),
+        ("POST", "/repositories/repo-1/chat"),
+        ("GET", "/repositories/repo-1/conversations"),
+        ("DELETE", "/repositories/repo-1"),
+    ]

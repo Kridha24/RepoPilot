@@ -6,6 +6,10 @@ from repopilot.config import Settings, get_settings
 from repopilot.providers.base import EmbeddingProvider, LLMProvider, ProviderError
 from repopilot.providers.fake import FakeEmbeddingProvider, FakeLLMProvider
 from repopilot.providers.hosted import HostedEmbeddingProvider, HostedLLMProvider
+from repopilot.providers.huggingface import (
+    HuggingFaceLLMProvider,
+    SentenceTransformerEmbeddingProvider,
+)
 from repopilot.providers.ollama import OllamaEmbeddingProvider, OllamaLLMProvider
 
 
@@ -22,6 +26,12 @@ def create_llm_provider(settings: Settings | None = None) -> LLMProvider:
         return OllamaLLMProvider(
             base_url=cfg.ollama_base_url,
             model_name=cfg.ollama_llm_model,
+        )
+    if cfg.llm_provider == "huggingface":
+        return HuggingFaceLLMProvider(
+            model_name=cfg.hf_llm_model,
+            load_in_4bit=cfg.hf_load_in_4bit,
+            device=cfg.hf_device,
         )
     if cfg.llm_provider == "fake":
         return FakeLLMProvider()
@@ -43,6 +53,13 @@ def create_embedding_provider(settings: Settings | None = None) -> EmbeddingProv
             base_url=cfg.ollama_base_url,
             model_name=cfg.ollama_embedding_model,
             dimension=cfg.embedding_dim,
+        )
+    if cfg.embedding_provider == "huggingface":
+        return SentenceTransformerEmbeddingProvider(
+            model_name=cfg.hf_embedding_model,
+            dimension=cfg.embedding_dim,
+            batch_size=cfg.hf_embedding_batch_size,
+            device=cfg.hf_device,
         )
     if cfg.embedding_provider == "fake":
         return FakeEmbeddingProvider(dimension=cfg.embedding_dim)

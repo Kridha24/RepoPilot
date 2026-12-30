@@ -18,7 +18,7 @@ from repopilot.config import Settings
 from repopilot.db.repository import InMemoryChunkStore
 from repopilot.db.run_store import InMemoryRunStore
 from repopilot.providers.fake import FakeEmbeddingProvider, FakeLLMProvider
-from repopilot.sandbox.docker_runner import FakeSandboxRunner
+from repopilot.sandbox.docker_runner import FakeSandboxRunner, SandboxResult
 from repopilot.ui.client import iter_sse_events
 
 
@@ -127,7 +127,26 @@ def test_submit_stream_and_fetch_completed_run(tmp_path: Path) -> None:
             store=InMemoryChunkStore(),
             embedder=FakeEmbeddingProvider(dimension=32),
             llm=llm,
-            sandbox=FakeSandboxRunner(),
+            sandbox=FakeSandboxRunner(
+                results=[
+                    SandboxResult(
+                        executed=True,
+                        passed=False,
+                        exit_code=1,
+                        stdout="1 failed",
+                        stderr="",
+                        duration_ms=20.0,
+                    ),
+                    SandboxResult(
+                        executed=True,
+                        passed=True,
+                        exit_code=0,
+                        stdout="1 passed",
+                        stderr="",
+                        duration_ms=30.0,
+                    ),
+                ]
+            ),
             settings=Settings(_env_file=None, embedding_provider="fake", embedding_dim=32),
             on_step=on_step,
         )
@@ -158,7 +177,7 @@ def test_submit_stream_and_fetch_completed_run(tmp_path: Path) -> None:
         assert detail["citations"][0]["file_path"] == "greeter.py"
         assert "raise ValueError('empty')" in detail["proposed_diff"]
         assert "1 passed" in detail["test_output"]
-        assert len(detail["steps"]) == 7
+        assert len(detail["steps"]) == 8
 
 
 def test_executor_exception_emits_error_event() -> None:

@@ -11,13 +11,17 @@ import uvicorn
 from fastapi import FastAPI, Request, Response
 
 from repopilot.api.errors import register_exception_handlers
+from repopilot.api.rag_manager import RepositoryRAGManager
 from repopilot.api.routes import router
 from repopilot.api.security import SlidingWindowRateLimiter
 from repopilot.api.service import RunExecutor, RunManager
 from repopilot.config import Settings, get_settings
 from repopilot.db.engine import create_db_engine, init_db
+from repopilot.db.rag_store import InMemoryRAGStore, PostgresRAGStore, RAGStore
+from repopilot.db.repository import ChunkStore, InMemoryChunkStore, PostgresChunkStore
 from repopilot.db.run_store import InMemoryRunStore, PostgresRunStore, RunStore
 from repopilot.logging_config import configure_logging, request_id_var
+from repopilot.providers.base import EmbeddingProvider, LLMProvider
 
 logger = logging.getLogger("repopilot.api.http")
 
@@ -28,6 +32,10 @@ def create_app(
     executor: RunExecutor | None = None,
     run_store: RunStore | None = None,
     rate_limiter: SlidingWindowRateLimiter | None = None,
+    chunk_store: ChunkStore | None = None,
+    rag_store: RAGStore | None = None,
+    embedder: EmbeddingProvider | None = None,
+    llm: LLMProvider | None = None,
 ) -> FastAPI:
     """Build and configure the production-ready RepoPilot FastAPI application."""
     cfg = settings or get_settings()
@@ -35,21 +43,44 @@ def create_app(
 
     db_engine = None
     resolved_store: RunStore
+    resolved_chunk_store: ChunkStore
+    resolved_rag_store: RAGStore
+    use_in_memory = cfg.llm_provider == "fake" and cfg.embedding_provider == "fake"
+
     if run_store is not None:
         resolved_store = run_store
-    elif cfg.llm_provider == "fake" and cfg.embedding_provider == "fake":
+    elif use_in_memory:
         resolved_store = InMemoryRunStore()
     else:
         db_engine = create_db_engine(cfg.database_url)
-        try:
-            init_db(db_engine)
-        except Exception as exc:
-            logger.warning("Database init deferred on startup: %s", exc)
         resolved_store = PostgresRunStore(db_engine)
+
+    if chunk_store is not None:
+        resolved_chunk_store = chunk_store
+    elif db_engine is not None:
+        resolved_chunk_store = PostgresChunkStore(db_engine)
+    else:
+        resolved_chunk_store = InMemoryChunkStore()
+
+    if rag_store is not None:
+        resolved_rag_store = rag_store
+    elif db_engine is not None:
+        resolved_rag_store = PostgresRAGStore(db_engine)
+    else:
+        resolved_rag_store = InMemoryRAGStore(chunk_store=resolved_chunk_store)
 
     manager = RunManager(
         executor=executor,
         run_store=resolved_store,
+        max_queue_size=cfg.job_queue_max_size,
+        worker_count=cfg.job_worker_count,
+    )
+    rag_manager = RepositoryRAGManager(
+        settings=cfg,
+        chunk_store=resolved_chunk_store,
+        rag_store=resolved_rag_store,
+        embedder=embedder,
+        llm=llm,
         max_queue_size=cfg.job_queue_max_size,
         worker_count=cfg.job_worker_count,
     )
@@ -60,21 +91,29 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        if db_engine is not None:
+            try:
+                init_db(db_engine, embedding_dim=cfg.embedding_dim)
+            except Exception as exc:
+                logger.warning("Database init deferred on startup: %s", exc)
         await manager.start()
+        await rag_manager.start()
         try:
             yield
         finally:
+            await rag_manager.stop()
             await manager.stop()
 
     app = FastAPI(
         title="RepoPilot API",
         version="0.1.0",
-        description="Submit GitHub issues, stream agent progress, and inspect sandbox results.",
+        description="Submit GitHub issues, index repositories, and query codebases via RAG.",
         lifespan=lifespan,
     )
     app.state.settings = cfg
     app.state.db_engine = db_engine
     app.state.run_manager = manager
+    app.state.rag_manager = rag_manager
     app.state.rate_limiter = limiter
 
     @app.middleware("http")

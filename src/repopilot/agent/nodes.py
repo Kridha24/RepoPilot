@@ -28,6 +28,7 @@ from repopilot.sandbox.patch_applier import (
     PatchApplyError,
     PatchProposal,
     apply_patch_proposal,
+    prepare_regression_only_workspace,
 )
 
 
@@ -43,6 +44,8 @@ class AgentDependencies:
     retrieval_config: RetrievalConfig
     max_files_to_read: int = 5
     max_file_bytes: int = 204_800
+    max_context_chars_per_file: int = 16_000
+    context_window_padding: int = 80
 
 
 def _telemetry_patch(tracker: RunTracker) -> dict[str, object]:
@@ -61,6 +64,60 @@ def _telemetry_patch(tracker: RunTracker) -> dict[str, object]:
 
 def _add_line_numbers(text: str) -> str:
     return "\n".join(f"{idx:04d}: {line}" for idx, line in enumerate(text.splitlines(), start=1))
+
+
+def _build_centered_excerpt(
+    text: str,
+    ranges: list[tuple[int, int]],
+    *,
+    max_chars: int = 16_000,
+    padding_lines: int = 80,
+) -> str:
+    """Return full numbered file if within budget, else centered line windows around hits."""
+    full_numbered = _add_line_numbers(text)
+    if len(full_numbered) <= max_chars:
+        return full_numbered
+
+    lines = text.splitlines()
+    total = len(lines)
+    if total == 0:
+        return ""
+
+    windows: list[tuple[int, int]] = [(1, min(total, 40))]
+    if ranges:
+        for start_l, end_l in ranges:
+            windows.append((max(1, start_l - padding_lines), min(total, end_l + padding_lines)))
+    else:
+        windows.append((1, min(total, 160)))
+
+    windows.sort()
+    merged: list[list[int]] = []
+    for s, e in windows:
+        if not merged or s > merged[-1][1] + 5:
+            merged.append([s, e])
+        else:
+            merged[-1][1] = max(merged[-1][1], e)
+
+    parts: list[str] = []
+    used_chars = 0
+    prev_end = 0
+    for s, e in merged:
+        if prev_end > 0 and s > prev_end + 1:
+            marker = f"... [lines {prev_end + 1}-{s - 1} omitted] ..."
+            parts.append(marker)
+            used_chars += len(marker) + 1
+        for line_no in range(s, e + 1):
+            formatted = f"{line_no:04d}: {lines[line_no - 1]}"
+            if used_chars + len(formatted) + 1 > max_chars:
+                parts.append(f"... [truncated at {max_chars} chars] ...")
+                return "\n".join(parts)
+            parts.append(formatted)
+            used_chars += len(formatted) + 1
+        prev_end = e
+
+    if prev_end < total:
+        parts.append(f"... [lines {prev_end + 1}-{total} omitted] ...")
+    return "\n".join(parts)
 
 
 def make_understand_node(deps: AgentDependencies):
@@ -139,6 +196,11 @@ def make_search_node(deps: AgentDependencies):
             }
             for f in res.files
         ]
+        matched_ranges: dict[str, list[tuple[int, int]]] = {}
+        for rc in res.chunks[:30]:
+            matched_ranges.setdefault(rc.chunk.file_path, []).append(
+                (rc.chunk.start_line, rc.chunk.end_line)
+            )
 
         deps.tracker.record_step(
             node_name="search",
@@ -150,6 +212,7 @@ def make_search_node(deps: AgentDependencies):
         )
         return {
             "candidate_files": candidates,
+            "matched_ranges": matched_ranges,
             **_telemetry_patch(deps.tracker),
         }
 
@@ -163,6 +226,7 @@ def make_read_file_node(deps: AgentDependencies):
         started = time.perf_counter()
         repo_dir = Path(state["repo_dir"]).resolve()
         candidates = state.get("candidate_files", [])
+        matched_ranges = state.get("matched_ranges", {})
 
         file_contents: dict[str, str] = {}
         for item in candidates[: deps.max_files_to_read]:
@@ -182,7 +246,15 @@ def make_read_file_node(deps: AgentDependencies):
                 max_file_bytes=deps.max_file_bytes,
             )
             if decision.include and decision.text is not None:
-                file_contents[rel_str] = _add_line_numbers(decision.text)
+                ranges = list(matched_ranges.get(rel_str) or [])
+                if not ranges and "start_line" in item and "end_line" in item:
+                    ranges = [(int(item["start_line"]), int(item["end_line"]))]  # type: ignore[arg-type]
+                file_contents[rel_str] = _build_centered_excerpt(
+                    decision.text,
+                    ranges,
+                    max_chars=deps.max_context_chars_per_file,
+                    padding_lines=deps.context_window_padding,
+                )
 
         deps.tracker.record_step(
             node_name="read_file",
@@ -326,6 +398,7 @@ def make_write_patch_node(deps: AgentDependencies):
         repo_dir = Path(state["repo_dir"])
         work_root = Path(state["work_dir"])
         attempt = state.get("retry_count", 0)
+        baseline_copy = work_root / f"baseline_{attempt}"
         workspace_copy = work_root / f"attempt_{attempt}"
 
         patch_error: str | None = None
@@ -335,10 +408,11 @@ def make_write_patch_node(deps: AgentDependencies):
 
         try:
             proposal = _parse_patch_proposal(resp.content)
+            regression_paths = prepare_regression_only_workspace(repo_dir, baseline_copy, proposal)
             applied = apply_patch_proposal(repo_dir, workspace_copy, proposal)
             proposed_diff = applied.unified_diff
             modified_files = applied.modified_files
-            test_paths = applied.test_paths
+            test_paths = applied.test_paths or regression_paths
         except PatchApplyError as exc:
             patch_error = str(exc)
 
@@ -357,6 +431,7 @@ def make_write_patch_node(deps: AgentDependencies):
             "proposed_diff": proposed_diff,
             "modified_files": modified_files,
             "test_paths": test_paths,
+            "baseline_copy_dir": str(baseline_copy),
             "workspace_copy_dir": str(workspace_copy),
             "patch_error": patch_error,
             **_telemetry_patch(deps.tracker),
@@ -366,7 +441,7 @@ def make_write_patch_node(deps: AgentDependencies):
 
 
 def make_run_tests_node(deps: AgentDependencies):
-    """Node 6: Execute tests strictly inside the isolated Docker sandbox."""
+    """Node 6: Execute two-phase regression verification strictly inside the Docker sandbox."""
 
     def run_tests(state: AgentState) -> dict[str, Any]:
         started = time.perf_counter()
@@ -384,26 +459,108 @@ def make_run_tests_node(deps: AgentDependencies):
                 **_telemetry_patch(deps.tracker),
             }
 
+        baseline_dir = Path(state["baseline_copy_dir"])
         workspace_dir = Path(state["workspace_copy_dir"])
         test_paths = state.get("test_paths") or None
-        sandbox_res = deps.sandbox.run_tests(workspace_dir, test_paths=test_paths)
+
+        # Stage 1: Confirm the regression test fails on the original buggy codebase.
+        baseline_res = deps.sandbox.run_tests(
+            baseline_dir,
+            test_paths=test_paths,
+            run_full_suite=False,
+        )
+        if not baseline_res.executed:
+            deps.tracker.record_step(
+                node_name="run_tests",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                usage=TokenUsage(),
+                input_summary={"stage": "baseline", "test_paths": test_paths or ["<default>"]},
+                output_summary={"sandbox_executed": False, "passed": False, "exit_code": -1},
+            )
+            return {
+                "sandbox_executed": False,
+                "tests_passed": False,
+                "test_exit_code": baseline_res.exit_code,
+                "test_output": baseline_res.combined_output,
+                **_telemetry_patch(deps.tracker),
+            }
+
+        if baseline_res.passed:
+            msg = (
+                "False-positive verification rejected: regression test passed on unpatched "
+                "buggy repository without reproducing the issue.\n"
+                f"{baseline_res.combined_output}"
+            ).strip()
+            deps.tracker.record_step(
+                node_name="run_tests",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                usage=TokenUsage(),
+                input_summary={"stage": "baseline", "test_paths": test_paths or ["<default>"]},
+                output_summary={"sandbox_executed": True, "passed": False, "exit_code": 0},
+            )
+            return {
+                "sandbox_executed": True,
+                "tests_passed": False,
+                "test_exit_code": 0,
+                "test_output": msg,
+                **_telemetry_patch(deps.tracker),
+            }
+
+        if baseline_res.exit_code != 1:
+            msg = (
+                f"Regression test failed to reproduce issue cleanly on unpatched repository "
+                f"(expected exit code 1, got {baseline_res.exit_code}).\n"
+                f"{baseline_res.combined_output}"
+            ).strip()
+            deps.tracker.record_step(
+                node_name="run_tests",
+                duration_ms=(time.perf_counter() - started) * 1000.0,
+                usage=TokenUsage(),
+                input_summary={"stage": "baseline", "test_paths": test_paths or ["<default>"]},
+                output_summary={
+                    "sandbox_executed": True,
+                    "passed": False,
+                    "exit_code": baseline_res.exit_code,
+                },
+            )
+            return {
+                "sandbox_executed": True,
+                "tests_passed": False,
+                "test_exit_code": baseline_res.exit_code,
+                "test_output": msg,
+                **_telemetry_patch(deps.tracker),
+            }
+
+        # Stage 2: Run the identical regression test AND the full original suite on patched code.
+        patched_res = deps.sandbox.run_tests(
+            workspace_dir,
+            test_paths=test_paths,
+            run_full_suite=True,
+        )
+        combined = (
+            "[Stage 1 — Baseline (Unpatched) Bug Reproduction: FAILED as expected (exit=1)]\n"
+            f"{baseline_res.combined_output}\n\n"
+            f"[Stage 2 — Patched Regression + Full Suite: "
+            f"{'PASSED' if patched_res.passed else 'FAILED'} (exit={patched_res.exit_code})]\n"
+            f"{patched_res.combined_output}"
+        ).strip()
 
         deps.tracker.record_step(
             node_name="run_tests",
             duration_ms=(time.perf_counter() - started) * 1000.0,
             usage=TokenUsage(),
-            input_summary={"test_paths": test_paths or ["<default>"]},
+            input_summary={"stage": "patched", "test_paths": test_paths or ["<default>"]},
             output_summary={
-                "sandbox_executed": sandbox_res.executed,
-                "passed": sandbox_res.passed,
-                "exit_code": sandbox_res.exit_code,
+                "sandbox_executed": patched_res.executed,
+                "passed": patched_res.passed,
+                "exit_code": patched_res.exit_code,
             },
         )
         return {
-            "sandbox_executed": sandbox_res.executed,
-            "tests_passed": sandbox_res.passed,
-            "test_exit_code": sandbox_res.exit_code,
-            "test_output": sandbox_res.combined_output,
+            "sandbox_executed": patched_res.executed,
+            "tests_passed": patched_res.executed and patched_res.passed,
+            "test_exit_code": patched_res.exit_code,
+            "test_output": combined,
             **_telemetry_patch(deps.tracker),
         }
 

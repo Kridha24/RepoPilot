@@ -17,9 +17,10 @@ dist/
 build/
 *.egg-info/
 
-# Local data & cloned repos
+# Local data, exports & cloned repos
 data/
 .repopilot_cache/
+*.zip
 
 # OS & editor
 .DS_Store

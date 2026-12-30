@@ -25,6 +25,21 @@ dev = [
     "ruff>=0.8.0",
 ]
 
+[project.optional-dependencies]
+local-ml = [
+    "accelerate>=1.0.0",
+    "sentence-transformers>=3.3.0",
+    "transformers>=4.46.0",
+]
+colab = [
+    "accelerate>=1.0.0",
+    "bitsandbytes>=0.44.0",
+    "matplotlib>=3.9.0",
+    "pandas>=2.2.0",
+    "sentence-transformers>=3.3.0",
+    "transformers>=4.46.0",
+]
+
 [project.scripts]
 repopilot-ingest = "repopilot.ingestion.cli:main"
 repopilot-retrieve = "repopilot.retrieval.cli:main"
@@ -42,7 +57,7 @@ packages = ["src/repopilot"]
 line-length = 100
 target-version = "py312"
 src = ["src", "tests", "scripts"]
-extend-exclude = ["data", ".venv"]
+extend-exclude = ["data", ".venv", "notebooks/RepoPilot_Colab_Synced.ipynb"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]

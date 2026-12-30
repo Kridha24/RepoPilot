@@ -11,6 +11,12 @@ from repopilot.providers.base import (
 )
 from repopilot.providers.factory import create_embedding_provider, create_llm_provider
 from repopilot.providers.fake import FakeEmbeddingProvider, FakeLLMProvider
+from repopilot.providers.huggingface import (
+    HuggingFaceLLMProvider,
+    SentenceTransformerEmbeddingProvider,
+    clear_hf_model_caches,
+    detect_torch_device,
+)
 
 __all__ = [
     "ChatMessage",
@@ -18,10 +24,14 @@ __all__ = [
     "EmbeddingResult",
     "FakeEmbeddingProvider",
     "FakeLLMProvider",
+    "HuggingFaceLLMProvider",
     "LLMProvider",
     "LLMResponse",
     "ProviderError",
+    "SentenceTransformerEmbeddingProvider",
     "TokenUsage",
+    "clear_hf_model_caches",
     "create_embedding_provider",
     "create_llm_provider",
+    "detect_torch_device",
 ]

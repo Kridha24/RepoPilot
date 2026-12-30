@@ -219,3 +219,19 @@ def test_ui_client_sends_api_key_header() -> None:
         client=client,
     )
     assert seen_headers.get("x-api-key") == "my-secret-key"
+
+
+def test_readiness_returns_503_when_real_mode_lacks_docker() -> None:
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="ollama",
+        embedding_provider="ollama",
+    )
+    app = create_app(settings=cfg, run_store=InMemoryRunStore())
+    app.state.db_engine = None
+    with TestClient(app) as client:
+        ready = client.get("/health/ready")
+        assert ready.status_code == 503
+        body = ready.json()
+        assert body["status"] == "degraded"
+        assert body["checks"]["docker"] != "ok"

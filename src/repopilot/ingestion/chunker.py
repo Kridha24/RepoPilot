@@ -294,3 +294,29 @@ def chunk_python_file(
 
     flush_module_buffer()
     return chunks[:max_chunks_per_file]
+
+
+def extract_imports(source_code: str) -> list[str]:
+    """Extract normalized top-level Python import statements using tree-sitter."""
+    if not source_code.strip():
+        return []
+
+    parser = Parser(_PY_LANGUAGE)
+    source_bytes = source_code.encode("utf-8")
+    tree = parser.parse(source_bytes)
+
+    seen: set[str] = set()
+    imports: list[str] = []
+
+    def _visit(node: Node) -> None:
+        if node.type in {"import_statement", "import_from_statement"}:
+            stmt = " ".join(_node_text(source_bytes, node).split())
+            if stmt and stmt not in seen:
+                seen.add(stmt)
+                imports.append(stmt)
+            return
+        for child in node.children:
+            _visit(child)
+
+    _visit(tree.root_node)
+    return imports

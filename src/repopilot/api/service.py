@@ -68,6 +68,11 @@ class RunExecutor(Protocol):
 def build_default_executor(settings: Settings | None = None) -> RunExecutor:
     """Create the default executor wired from `Settings`."""
     cfg = settings or get_settings()
+    shared_memory_store: InMemoryChunkStore | None = (
+        InMemoryChunkStore()
+        if cfg.llm_provider == "fake" and cfg.embedding_provider == "fake"
+        else None
+    )
 
     def _execute(
         request: CreateRunRequest,
@@ -78,8 +83,8 @@ def build_default_executor(settings: Settings | None = None) -> RunExecutor:
         issue = fetch_github_issue(request.issue_url, github_token=token)
 
         store: ChunkStore
-        if cfg.llm_provider == "fake" and cfg.embedding_provider == "fake":
-            store = InMemoryChunkStore()
+        if shared_memory_store is not None:
+            store = shared_memory_store
         else:
             engine = create_db_engine(cfg.database_url)
             init_db(engine)

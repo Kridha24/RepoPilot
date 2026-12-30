@@ -27,6 +27,7 @@ class AgentState(TypedDict, total=False):
     problem_summary: str
     search_queries: list[str]
     candidate_files: list[dict[str, object]]
+    matched_ranges: dict[str, list[tuple[int, int]]]
     file_contents: dict[str, str]
 
     # Plan & patch
@@ -36,6 +37,7 @@ class AgentState(TypedDict, total=False):
     proposed_diff: str
     modified_files: list[str]
     test_paths: list[str]
+    baseline_copy_dir: str
     workspace_copy_dir: str
     patch_error: str | None
 

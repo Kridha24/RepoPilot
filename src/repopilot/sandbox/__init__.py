@@ -15,6 +15,7 @@ from repopilot.sandbox.patch_applier import (
     PatchApplyError,
     PatchProposal,
     apply_patch_proposal,
+    prepare_regression_only_workspace,
 )
 
 __all__ = [
@@ -30,4 +31,5 @@ __all__ = [
     "apply_patch_proposal",
     "build_docker_command",
     "build_repo_tar_bytes",
+    "prepare_regression_only_workspace",
 ]

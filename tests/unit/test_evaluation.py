@@ -178,8 +178,13 @@ def test_collector_uses_parent_commit_before_fix_and_excludes_pr_text(tmp_path: 
         settings=settings,
     )
     assert len(report.summaries) == 5
+    assert report.is_simulated is True
+    assert report.indexing_time_seconds >= 0.0
+    assert report.peak_memory_mb > 0.0
     for summary in report.summaries:
         assert summary.num_cases == 1
         assert summary.recall_at_5 == pytest.approx(1.0)
         assert summary.recall_at_10 == pytest.approx(1.0)
         assert summary.mrr == pytest.approx(1.0)
+        assert summary.p50_latency_ms >= 0.0
+        assert summary.p95_latency_ms >= summary.p50_latency_ms

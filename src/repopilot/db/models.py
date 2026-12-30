@@ -42,9 +42,24 @@ class Repository(Base):
     owner: Mapped[str] = mapped_column(String(255), nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
+    indexing_status: Mapped[str] = mapped_column(String(32), nullable=False, default="idle")
+    latest_commit_sha: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    indexed_files_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    indexed_chunks_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_metrics: Mapped[dict[str, object]] = mapped_column(JSONB, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
 
     commits: Mapped[list[IndexedCommit]] = relationship(
+        back_populates="repository",
+        cascade="all, delete-orphan",
+    )
+    conversations: Mapped[list[RagConversation]] = relationship(
         back_populates="repository",
         cascade="all, delete-orphan",
     )
@@ -189,3 +204,64 @@ class AgentStep(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
 
     run: Mapped[AgentRun] = relationship(back_populates="steps")
+
+
+class SchemaMigration(Base):
+    """Versioned non-destructive database migration ledger."""
+
+    __tablename__ = "schema_migrations"
+
+    version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    applied_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+
+class RagConversation(Base):
+    """Persisted RAG Q&A conversation scoped to an indexed repository."""
+
+    __tablename__ = "rag_conversations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    repo_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("repositories.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    commit_sha: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    title: Mapped[str] = mapped_column(String(255), nullable=False, default="Repository Q&A")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=_utcnow,
+        onupdate=_utcnow,
+    )
+
+    repository: Mapped[Repository] = relationship(back_populates="conversations")
+    messages: Mapped[list[RagMessage]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        order_by="RagMessage.created_at",
+    )
+
+
+class RagMessage(Base):
+    """Single user or assistant turn inside a `RagConversation`."""
+
+    __tablename__ = "rag_messages"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("rag_conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    citations: Mapped[list[dict[str, object]]] = mapped_column(JSONB, default=list)
+    metrics: Mapped[dict[str, object]] = mapped_column(JSONB, default=dict)
+    insufficient_evidence: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+
+    conversation: Mapped[RagConversation] = relationship(back_populates="messages")

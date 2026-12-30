@@ -9,8 +9,10 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from sqlalchemy import Engine, delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
+from repopilot.db.engine import check_compatible_embedding_dim
 from repopilot.db.models import CodeChunk, IndexedCommit, Repository
 
 
@@ -148,6 +150,19 @@ class ChunkStore(Protocol):
         """Return the ready `indexed_commit_id` for a commit/model pair, or None."""
         ...
 
+    def get_latest_ready_commit(
+        self,
+        *,
+        repo_id: uuid.UUID,
+        embedding_model: str | None = None,
+    ) -> tuple[uuid.UUID, str] | None:
+        """Return `(indexed_commit_id, commit_sha)` for the latest ready commit of a repo."""
+        ...
+
+    def delete_repository(self, repo_id: uuid.UUID) -> bool:
+        """Delete a repository and its indexed commits/chunks, returning True if existed."""
+        ...
+
     def vector_search(
         self,
         *,
@@ -213,6 +228,7 @@ class PostgresChunkStore:
         embedding_model: str,
         embedding_dim: int,
     ) -> uuid.UUID:
+        check_compatible_embedding_dim(self._engine, embedding_dim)
         with Session(self._engine) as session:
             existing = session.scalar(
                 select(IndexedCommit).where(
@@ -251,41 +267,80 @@ class PostgresChunkStore:
         if not content_hashes:
             return {}
         unique_hashes = list(set(content_hashes))
+        cached: dict[str, list[float]] = {}
         with Session(self._engine) as session:
-            rows = session.execute(
-                select(CodeChunk.content_hash, CodeChunk.embedding)
-                .join(IndexedCommit, CodeChunk.indexed_commit_id == IndexedCommit.id)
-                .where(
-                    CodeChunk.content_hash.in_(unique_hashes),
-                    IndexedCommit.embedding_model == embedding_model,
-                    IndexedCommit.embedding_dim == embedding_dim,
-                    IndexedCommit.status == "ready",
+            for start in range(0, len(unique_hashes), 500):
+                batch = unique_hashes[start : start + 500]
+                stmt = (
+                    select(CodeChunk.content_hash, CodeChunk.embedding)
+                    .join(IndexedCommit, CodeChunk.indexed_commit_id == IndexedCommit.id)
+                    .where(
+                        CodeChunk.content_hash.in_(batch),
+                        IndexedCommit.embedding_model == embedding_model,
+                        IndexedCommit.embedding_dim == embedding_dim,
+                        IndexedCommit.status == "ready",
+                    )
                 )
-            ).all()
-        return {row[0]: [float(v) for v in row[1]] for row in rows}
+                if hasattr(stmt, "ext"):
+                    from sqlalchemy.dialects.postgresql import distinct_on
+
+                    stmt = stmt.ext(distinct_on(CodeChunk.content_hash))
+                else:
+                    stmt = stmt.distinct(CodeChunk.content_hash)
+                rows = session.execute(stmt).all()
+                for row in rows:
+                    cached[row[0]] = [float(v) for v in row[1]]
+        return cached
 
     def save_chunks(self, *, indexed_commit_id: uuid.UUID, chunks: list[CodeChunkInput]) -> int:
         if not chunks:
             return 0
+        deduped: list[CodeChunkInput] = []
+        seen_spans: set[tuple[str, str, int, int]] = set()
+        for c in chunks:
+            key = (c.file_path, c.symbol_name, c.start_line, c.end_line)
+            if key in seen_spans:
+                continue
+            seen_spans.add(key)
+            deduped.append(c)
+
+        inserted = 0
         with Session(self._engine) as session:
-            objects = [
-                CodeChunk(
-                    indexed_commit_id=indexed_commit_id,
-                    file_path=c.file_path,
-                    symbol_name=c.symbol_name,
-                    symbol_type=c.symbol_type,
-                    start_line=c.start_line,
-                    end_line=c.end_line,
-                    content=c.content,
-                    content_hash=c.content_hash,
-                    token_count=c.token_count,
-                    embedding=c.embedding,
+            for start in range(0, len(deduped), 200):
+                batch = deduped[start : start + 200]
+                rows = [
+                    {
+                        "id": uuid.uuid4(),
+                        "indexed_commit_id": indexed_commit_id,
+                        "file_path": c.file_path,
+                        "symbol_name": c.symbol_name,
+                        "symbol_type": c.symbol_type,
+                        "start_line": c.start_line,
+                        "end_line": c.end_line,
+                        "content": c.content,
+                        "content_hash": c.content_hash,
+                        "token_count": c.token_count,
+                        "embedding": c.embedding,
+                    }
+                    for c in batch
+                ]
+                stmt = (
+                    pg_insert(CodeChunk)
+                    .values(rows)
+                    .on_conflict_do_nothing(
+                        index_elements=[
+                            "indexed_commit_id",
+                            "file_path",
+                            "symbol_name",
+                            "start_line",
+                            "end_line",
+                        ]
+                    )
+                    .returning(CodeChunk.id)
                 )
-                for c in chunks
-            ]
-            session.add_all(objects)
+                inserted += len(session.scalars(stmt).all())
             session.commit()
-            return len(objects)
+            return inserted
 
     def mark_commit_status(
         self,
@@ -327,6 +382,33 @@ class PostgresChunkStore:
                 )
             )
             return commit.id if commit is not None else None
+
+    def get_latest_ready_commit(
+        self,
+        *,
+        repo_id: uuid.UUID,
+        embedding_model: str | None = None,
+    ) -> tuple[uuid.UUID, str] | None:
+        with Session(self._engine) as session:
+            stmt = select(IndexedCommit).where(
+                IndexedCommit.repo_id == repo_id,
+                IndexedCommit.status == "ready",
+            )
+            if embedding_model is not None:
+                stmt = stmt.where(IndexedCommit.embedding_model == embedding_model)
+            commit = session.scalar(stmt.order_by(IndexedCommit.indexed_at.desc()).limit(1))
+            if commit is None:
+                return None
+            return commit.id, commit.commit_sha
+
+    def delete_repository(self, repo_id: uuid.UUID) -> bool:
+        with Session(self._engine) as session:
+            repo = session.get(Repository, repo_id)
+            if repo is None:
+                return False
+            session.delete(repo)
+            session.commit()
+            return True
 
     def vector_search(
         self,
@@ -466,7 +548,13 @@ class InMemoryChunkStore:
 
     def save_chunks(self, *, indexed_commit_id: uuid.UUID, chunks: list[CodeChunkInput]) -> int:
         bucket = self.chunks.setdefault(indexed_commit_id, [])
+        existing_spans = {(c.file_path, c.symbol_name, c.start_line, c.end_line) for c in bucket}
+        added = 0
         for c in chunks:
+            key = (c.file_path, c.symbol_name, c.start_line, c.end_line)
+            if key in existing_spans:
+                continue
+            existing_spans.add(key)
             bucket.append(
                 StoredChunk(
                     id=uuid.uuid4(),
@@ -482,7 +570,8 @@ class InMemoryChunkStore:
                     embedding=list(c.embedding),
                 )
             )
-        return len(chunks)
+            added += 1
+        return added
 
     def mark_commit_status(
         self,
@@ -514,6 +603,31 @@ class InMemoryChunkStore:
             ):
                 return cid
         return None
+
+    def get_latest_ready_commit(
+        self,
+        *,
+        repo_id: uuid.UUID,
+        embedding_model: str | None = None,
+    ) -> tuple[uuid.UUID, str] | None:
+        matches = [
+            (cid, str(meta["commit_sha"]))
+            for cid, meta in self.commits.items()
+            if meta["repo_id"] == repo_id
+            and meta["status"] == "ready"
+            and (embedding_model is None or meta["embedding_model"] == embedding_model)
+        ]
+        return matches[-1] if matches else None
+
+    def delete_repository(self, repo_id: uuid.UUID) -> bool:
+        removed_keys = [k for k, uid in self.repositories.items() if uid == repo_id]
+        for k in removed_keys:
+            del self.repositories[k]
+        commit_ids = [cid for cid, meta in self.commits.items() if meta["repo_id"] == repo_id]
+        for cid in commit_ids:
+            self.commits.pop(cid, None)
+            self.chunks.pop(cid, None)
+        return bool(removed_keys or commit_ids)
 
     def vector_search(
         self,

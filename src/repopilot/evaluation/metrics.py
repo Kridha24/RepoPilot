@@ -1,7 +1,8 @@
-"""Information retrieval evaluation metrics: Recall@K and Mean Reciprocal Rank (MRR)."""
+"""IR evaluation metrics: Recall@K, MRR, latency percentiles, and resource stats."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 
@@ -29,8 +30,26 @@ class SetupEvalSummary:
     recall_at_10: float
     mrr: float
     avg_latency_ms: float
+    p50_latency_ms: float
+    p95_latency_ms: float
     total_tokens: int
     case_results: list[CaseEvalResult]
+
+
+def percentile(values: list[float], pct: float) -> float:
+    """Compute linear-interpolated percentile in `[0, 100]`."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (pct / 100.0) * (len(ordered) - 1)
+    lo = math.floor(rank)
+    hi = math.ceil(rank)
+    if lo == hi:
+        return ordered[lo]
+    frac = rank - lo
+    return ordered[lo] * (1.0 - frac) + ordered[hi] * frac
 
 
 def recall_at_k(predicted_files: list[str], gold_files: list[str], k: int) -> float:
@@ -56,7 +75,7 @@ def reciprocal_rank(predicted_files: list[str], gold_files: list[str]) -> float:
 
 
 def summarize_setup(setup_name: str, case_results: list[CaseEvalResult]) -> SetupEvalSummary:
-    """Compute macro-averaged Recall@5, Recall@10, and MRR across cases."""
+    """Compute macro-averaged Recall@5, Recall@10, MRR, and latency percentiles."""
     n = len(case_results)
     if n == 0:
         return SetupEvalSummary(
@@ -66,16 +85,21 @@ def summarize_setup(setup_name: str, case_results: list[CaseEvalResult]) -> Setu
             recall_at_10=0.0,
             mrr=0.0,
             avg_latency_ms=0.0,
+            p50_latency_ms=0.0,
+            p95_latency_ms=0.0,
             total_tokens=0,
             case_results=[],
         )
+    latencies = [r.latency_ms for r in case_results]
     return SetupEvalSummary(
         setup_name=setup_name,
         num_cases=n,
         recall_at_5=sum(r.recall_at_5 for r in case_results) / n,
         recall_at_10=sum(r.recall_at_10 for r in case_results) / n,
         mrr=sum(r.reciprocal_rank for r in case_results) / n,
-        avg_latency_ms=sum(r.latency_ms for r in case_results) / n,
+        avg_latency_ms=sum(latencies) / n,
+        p50_latency_ms=percentile(latencies, 50.0),
+        p95_latency_ms=percentile(latencies, 95.0),
         total_tokens=sum(r.tokens_used for r in case_results),
         case_results=case_results,
     )
@@ -84,12 +108,13 @@ def summarize_setup(setup_name: str, case_results: list[CaseEvalResult]) -> Setu
 def format_comparison_markdown(summaries: list[SetupEvalSummary]) -> str:
     """Render a clean Markdown comparison table for multiple retrieval setups."""
     lines = [
-        "| Setup | Cases | Recall@5 | Recall@10 | MRR | Avg Latency (ms) | Tokens |",
-        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Setup | Cases | Recall@5 | Recall@10 | MRR | P50 (ms) | P95 (ms) | Tokens |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for s in summaries:
         lines.append(
             f"| `{s.setup_name}` | {s.num_cases} | {s.recall_at_5:.3f} | "
-            f"{s.recall_at_10:.3f} | {s.mrr:.3f} | {s.avg_latency_ms:.1f} | {s.total_tokens} |"
+            f"{s.recall_at_10:.3f} | {s.mrr:.3f} | {s.p50_latency_ms:.1f} | "
+            f"{s.p95_latency_ms:.1f} | {s.total_tokens} |"
         )
     return "\n".join(lines)

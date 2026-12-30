@@ -5,32 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 
-from repopilot.providers.base import TokenUsage
-
-# Approximate USD per 1M tokens (input, output) for common hosted models.
-# Local Ollama and fake providers default to $0.00.
-_MODEL_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "gpt-4o-mini": (0.15, 0.60),
-    "gpt-4o": (2.50, 10.00),
-    "gpt-4.1-mini": (0.40, 1.60),
-    "gpt-4.1": (2.00, 8.00),
-    "text-embedding-3-small": (0.02, 0.00),
-    "text-embedding-3-large": (0.13, 0.00),
-}
-
-
-def estimate_cost_usd(model_name: str, usage: TokenUsage) -> float:
-    """Estimate USD cost from token counts unless already provided by the adapter."""
-    if usage.cost_usd > 0.0:
-        return usage.cost_usd
-    lower = model_name.lower()
-    if lower.startswith("fake"):
-        return 0.0
-    rates = _MODEL_PRICING_PER_1M.get(lower)
-    if rates is None:
-        return 0.0
-    in_rate, out_rate = rates
-    return (usage.prompt_tokens * in_rate + usage.completion_tokens * out_rate) / 1_000_000.0
+from repopilot.providers.base import TokenUsage, estimate_cost_usd
 
 
 @dataclass(frozen=True, slots=True)

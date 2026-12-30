@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import difflib
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from repopilot.ingestion.filters import is_in_ignored_dir, is_secret_path
+
+_TEST_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+test_|^\s*class\s+Test", re.MULTILINE)
+_ASSERT_OR_RAISES_RE = re.compile(r"\bassert\b|pytest\.raises|self\.assert")
+_TRIVIAL_ASSERT_RE = re.compile(r"^\s*assert\s+(?:True|1\s*==\s*1)\s*(?:#.*)?$", re.MULTILINE)
 
 
 class PatchApplyError(RuntimeError):
@@ -111,23 +116,106 @@ def _build_unified_diff(rel_path: str, before: str, after: str) -> str:
     )
 
 
+def _is_valid_test_file_path(rel_path: Path) -> bool:
+    if rel_path.suffix.lower() != ".py":
+        return False
+    name = rel_path.name.lower()
+    in_tests_dir = any(part.lower() in {"tests", "test"} for part in rel_path.parts[:-1])
+    return in_tests_dir or name.startswith("test_") or name.endswith("_test.py")
+
+
+def _strip_comments_and_blank_lines(code: str) -> str:
+    lines: list[str] = []
+    for raw in code.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        lines.append(stripped)
+    return "\n".join(lines)
+
+
+def _validate_test_spec(spec: NewFileSpec) -> None:
+    rel_spec = Path(spec.file_path.strip())
+    if not _is_valid_test_file_path(rel_spec):
+        raise PatchApplyError(f"Refusing to write non-test file via `test_files`: {spec.file_path}")
+    if not _TEST_DEF_RE.search(spec.content):
+        raise PatchApplyError(
+            f"Test file `{spec.file_path}` must define at least one `test_*` function."
+        )
+    if not _ASSERT_OR_RAISES_RE.search(spec.content):
+        raise PatchApplyError(
+            f"Test file `{spec.file_path}` must contain at least one assertion or pytest.raises."
+        )
+    if _TRIVIAL_ASSERT_RE.search(spec.content):
+        raise PatchApplyError(
+            f"Test file `{spec.file_path}` contains a trivial `assert True` check."
+        )
+
+
+def prepare_regression_only_workspace(
+    source_repo_dir: Path,
+    workspace_dir: Path,
+    proposal: PatchProposal,
+) -> list[str]:
+    """Copy `source_repo_dir` and write ONLY regression tests (no source fix edits)."""
+    if not proposal.test_files and not proposal.test_paths:
+        raise PatchApplyError(
+            "Regression verification requires at least one regression test file or test path."
+        )
+
+    copy_clean_workspace(source_repo_dir, workspace_dir)
+    test_paths: list[str] = list(proposal.test_paths)
+
+    for spec in proposal.test_files:
+        _validate_test_spec(spec)
+        target = _resolve_safe_path(workspace_dir, spec.file_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        normalized = spec.content if spec.content.endswith("\n") else spec.content + "\n"
+        target.write_text(normalized, encoding="utf-8")
+        if spec.file_path not in test_paths:
+            test_paths.append(spec.file_path)
+
+    return test_paths
+
+
 def apply_patch_proposal(
     source_repo_dir: Path,
     workspace_dir: Path,
     proposal: PatchProposal,
 ) -> PatchApplyResult:
     """Copy `source_repo_dir` to `workspace_dir`, apply edits/tests, and return a unified diff."""
-    if not proposal.edits and not proposal.test_files:
-        raise PatchApplyError("Patch proposal contains no edits and no test files.")
+    if not proposal.edits:
+        raise PatchApplyError(
+            "Patch proposal must include at least one source code edit in `edits`."
+        )
 
     copy_clean_workspace(source_repo_dir, workspace_dir)
 
     file_snapshots: dict[str, tuple[str, str]] = {}
+    has_non_test_edit = False
 
     for edit in proposal.edits:
         target = _resolve_safe_path(workspace_dir, edit.file_path)
         if not target.exists() or not target.is_file():
             raise PatchApplyError(f"Target file does not exist: {edit.file_path}")
+        if edit.search == edit.replace:
+            raise PatchApplyError(f"No-op edit proposed for {edit.file_path}.")
+        if _strip_comments_and_blank_lines(edit.search) == _strip_comments_and_blank_lines(
+            edit.replace
+        ):
+            raise PatchApplyError(
+                f"Meaningless edit in {edit.file_path}: only whitespace or comments changed."
+            )
+
+        rel_edit = Path(edit.file_path.strip())
+        if _is_valid_test_file_path(rel_edit):
+            if "pytest.mark.skip" in edit.replace or "pytest.skip(" in edit.replace:
+                raise PatchApplyError(
+                    f"Refusing to weaken existing test file `{edit.file_path}` with skip markers."
+                )
+        else:
+            has_non_test_edit = True
+
         current = target.read_text(encoding="utf-8")
         occurrences = current.count(edit.search)
         if occurrences == 0:
@@ -146,8 +234,14 @@ def apply_patch_proposal(
         orig = file_snapshots[edit.file_path][0] if edit.file_path in file_snapshots else current
         file_snapshots[edit.file_path] = (orig, updated)
 
+    if not has_non_test_edit:
+        raise PatchApplyError(
+            "Test-only patch rejected: `edits` must modify at least one non-test source file."
+        )
+
     inferred_test_paths: list[str] = list(proposal.test_paths)
     for spec in proposal.test_files:
+        _validate_test_spec(spec)
         target = _resolve_safe_path(workspace_dir, spec.file_path)
         before = target.read_text(encoding="utf-8") if target.exists() else ""
         target.parent.mkdir(parents=True, exist_ok=True)

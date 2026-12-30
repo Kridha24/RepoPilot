@@ -55,7 +55,13 @@ class SandboxResult:
 class SandboxRunner(Protocol):
     """Protocol for running tests inside an isolated environment."""
 
-    def run_tests(self, repo_dir: Path, *, test_paths: list[str] | None = None) -> SandboxResult:
+    def run_tests(
+        self,
+        repo_dir: Path,
+        *,
+        test_paths: list[str] | None = None,
+        run_full_suite: bool = True,
+    ) -> SandboxResult:
         """Execute repository tests on a copy of `repo_dir` and return real output."""
         ...
 
@@ -87,20 +93,29 @@ def build_docker_command(
     config: SandboxConfig,
     *,
     test_paths: list[str] | None = None,
+    run_full_suite: bool = True,
 ) -> list[str]:
     """Construct a hardened `docker run` command with zero host mounts or network."""
-    pytest_args = list(config.test_command)
-    if test_paths:
-        safe_paths = [p for p in test_paths if not p.startswith("-") and ".." not in Path(p).parts]
-        pytest_args.extend(safe_paths)
+    base_cmd = list(config.test_command)
+    safe_paths = [
+        p for p in (test_paths or []) if not p.startswith("-") and ".." not in Path(p).parts
+    ]
 
-    quoted_cmd = " ".join(subprocess.list2cmdline([arg]) for arg in pytest_args)
-    shell_script = (
-        "mkdir -p /tmp/repo && "
-        "tar -xf - -C /tmp/repo && "
-        "cd /tmp/repo && "
-        f"timeout {int(config.timeout_seconds)}s {quoted_cmd}"
-    )
+    if safe_paths and run_full_suite:
+        targeted = " ".join(subprocess.list2cmdline([arg]) for arg in [*base_cmd, *safe_paths])
+        full = " ".join(subprocess.list2cmdline([arg]) for arg in base_cmd)
+        test_step = (
+            f"timeout {int(config.timeout_seconds)}s {targeted} && "
+            f"timeout {int(config.timeout_seconds)}s {full}"
+        )
+    elif safe_paths:
+        targeted = " ".join(subprocess.list2cmdline([arg]) for arg in [*base_cmd, *safe_paths])
+        test_step = f"timeout {int(config.timeout_seconds)}s {targeted}"
+    else:
+        full = " ".join(subprocess.list2cmdline([arg]) for arg in base_cmd)
+        test_step = f"timeout {int(config.timeout_seconds)}s {full}"
+
+    shell_script = f"mkdir -p /tmp/repo && tar -xf - -C /tmp/repo && cd /tmp/repo && {test_step}"
 
     return [
         "docker",
@@ -127,13 +142,52 @@ def build_docker_command(
     ]
 
 
+def check_docker_worker_ready(
+    *,
+    image: str = "repopilot-sandbox:latest",
+    timeout_seconds: float = 3.0,
+) -> tuple[bool, str]:
+    """Verify Docker CLI, daemon reachability, and sandbox image availability."""
+    if shutil.which("docker") is None:
+        return False, "docker_cli_missing"
+
+    try:
+        info = subprocess.run(
+            ["docker", "info"],
+            capture_output=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        if info.returncode != 0:
+            return False, "docker_daemon_unreachable"
+
+        img = subprocess.run(
+            ["docker", "image", "inspect", image],
+            capture_output=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+        if img.returncode != 0:
+            return False, f"sandbox_image_missing:{image}"
+    except (subprocess.TimeoutExpired, OSError):
+        return False, "docker_check_failed"
+
+    return True, "ok"
+
+
 class DockerSandboxRunner:
     """Runs repository tests strictly inside an isolated Docker container."""
 
     def __init__(self, config: SandboxConfig | None = None) -> None:
         self.config = config or SandboxConfig()
 
-    def run_tests(self, repo_dir: Path, *, test_paths: list[str] | None = None) -> SandboxResult:
+    def run_tests(
+        self,
+        repo_dir: Path,
+        *,
+        test_paths: list[str] | None = None,
+        run_full_suite: bool = True,
+    ) -> SandboxResult:
         started = time.perf_counter()
         if shutil.which("docker") is None:
             return SandboxResult(
@@ -147,7 +201,11 @@ class DockerSandboxRunner:
             )
 
         tar_payload = build_repo_tar_bytes(repo_dir)
-        cmd = build_docker_command(self.config, test_paths=test_paths)
+        cmd = build_docker_command(
+            self.config,
+            test_paths=test_paths,
+            run_full_suite=run_full_suite,
+        )
 
         try:
             proc = subprocess.run(
@@ -183,6 +241,11 @@ class DockerSandboxRunner:
         elapsed = (time.perf_counter() - started) * 1000.0
         stdout = proc.stdout.decode("utf-8", errors="replace")
         stderr = proc.stderr.decode("utf-8", errors="replace")
+        err_msg = (
+            "No tests were collected inside sandbox (pytest exit code 5)."
+            if proc.returncode == 5
+            else None
+        )
         return SandboxResult(
             executed=True,
             passed=proc.returncode == 0,
@@ -190,6 +253,7 @@ class DockerSandboxRunner:
             stdout=stdout,
             stderr=stderr,
             duration_ms=elapsed,
+            error=err_msg,
         )
 
 
@@ -212,7 +276,14 @@ class FakeSandboxRunner:
         )
         self.calls: list[tuple[Path, list[str] | None]] = []
 
-    def run_tests(self, repo_dir: Path, *, test_paths: list[str] | None = None) -> SandboxResult:
+    def run_tests(
+        self,
+        repo_dir: Path,
+        *,
+        test_paths: list[str] | None = None,
+        run_full_suite: bool = True,
+    ) -> SandboxResult:
+        del run_full_suite
         self.calls.append((repo_dir, test_paths))
         idx = min(len(self.calls) - 1, len(self._results) - 1)
         return self._results[idx]

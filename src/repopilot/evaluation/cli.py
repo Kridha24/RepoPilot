@@ -132,7 +132,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         repo_cache_dir=args.cache_dir,
         settings=settings,
     )
-    print(f"Embedder: {report.embedder_model} | LLM: {report.llm_model or 'none'}")
+    mode_label = "SIMULATED" if report.is_simulated else "REAL"
+    print(
+        f"Mode: {mode_label} | Embedder: {report.embedder_model} | "
+        f"LLM: {report.llm_model or 'none'} | "
+        f"IndexTime: {report.indexing_time_seconds:.2f}s | "
+        f"IndexTokens: {report.indexing_tokens} | "
+        f"CacheHitRate: {report.cache_hit_rate:.1%} | "
+        f"PeakMem: {report.peak_memory_mb:.2f} MB"
+    )
     print(format_comparison_markdown(report.summaries))
     return 0
 
