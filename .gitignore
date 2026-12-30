@@ -1,0 +1,29 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python & uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Local data & cloned repos
+data/
+.repopilot_cache/
+
+# OS & editor
+.DS_Store
+.vscode/
+.idea/
+.agents/
+.claude/
